@@ -15,7 +15,7 @@ struct Output {
     source: String,
 }
 
-/// `previous` is an earlier source and its compiler errors, to be fixed.
+/// `previous` is an earlier source and the errors it caused, to be fixed.
 pub fn generate(claude: &Claude, statement: &str, ladder: &Ladder, previous: Option<(&str, &str)>) -> Result<(String, Stats)> {
     let request = Request {
         prompt: "Write generator.rs.".to_owned(),
@@ -28,7 +28,7 @@ pub fn generate(claude: &Claude, statement: &str, ladder: &Ladder, previous: Opt
         "statement": statement,
         "tiers": tiers,
         "previous_source": previous.map(|(source, _)| source),
-        "compiler_errors": previous.map(|(_, errors)| errors),
+        "errors": previous.map(|(_, errors)| errors),
     });
     let (output, stats): (Output, _) = claude.ask_json(&request, &input)?;
     Ok((output.source, stats))

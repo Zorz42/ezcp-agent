@@ -5,7 +5,8 @@ use ezcp_agent::edit;
 use ezcp_agent::fix::{self, Language};
 use ezcp_agent::ladder::{self, Ladder};
 use ezcp_agent::project::{self, Kind, Outcome, Partial, Project};
-use ezcp_agent::stress::{self, Candidate, Stress};
+use ezcp_agent::report::Report;
+use ezcp_agent::stress::{self, Candidate, Generator, Stress};
 use ezcp_agent::task::{self, Task};
 use ezcp_agent::testset::{self, Target};
 use ezcp_agent::wrong::{self, Base};
@@ -52,7 +53,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let claude = Claude::new()?.with_cache(work.join(CACHE_FILE))?;
     // Checked before any tokens are spent.
     let cargo = Cargo::new()?.with_target_dir(work.join(TARGET_DIR));
-    let compiler = Compiler::new()?;
+    let compiler = Compiler::new(&work.join(stress::DIR).join(stress::BUILD))?;
 
     // Everything is regenerated on every run: unchanged inputs are served from the cache.
     let statement_path = dir.join(statement::FILE);
@@ -93,7 +94,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let stress = build_stress(&claude, &cargo, &work, &problem, &ladder, &project.generator())?;
     println!("Cross-checking {} solutions...", candidates.len());
-    let official = stress.check(&candidates, &mut rejected);
+    let official = stress.check(compiler.runner(), &candidates, &mut rejected);
     for (candidate, reason) in candidates.iter().zip(&rejected) {
         if let Some(reason) = reason {
             println!("  rejected {}: {reason}", candidate.name);
@@ -124,13 +125,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut solutions = assemble(&ladder, &confirmed, rung_sources, &project.subtasks, limits);
     let wrong = write_wrong(&claude, &statement, &official, &ladder, &project.subtasks, &solutions, config.tests.wrong)?;
     solutions.extend(wrong);
-    let targets = keep_compiling(&claude, &compiler, &mut project, &official, solutions)?;
+    let targets = keep_compiling(&claude, &mut project, &official, solutions)?;
     let is_wrong = |partial: &&Partial| matches!(partial.kind, Kind::Wrong { .. });
     let wrong_written = project.partials.iter().filter(is_wrong).count();
 
     project.write(&dir)?;
-    write_tests(&claude, &cargo, &work, &dir, &statement, &mut project, &targets)?;
-    if let Some(ms) = project.slowest_ms(UNOPTIMIZED)?.filter(|&ms| 2 * ms > project.time_limit_ms) {
+    let report = write_tests(&claude, &cargo, &work, &dir, &statement, &mut project, &targets)?;
+    if let Some(ms) = project.slowest_ms(&report, UNOPTIMIZED).filter(|&ms| 2 * ms > u64::from(project.time_limit_ms)) {
         println!("  unoptimized takes {ms} ms of {} ms: the limits may be too tight", project.time_limit_ms);
     }
     let caught = project.partials.iter().filter(is_wrong).count();
@@ -241,7 +242,8 @@ fn write_wrong(claude: &Claude, statement: &str, official: &str, ladder: &Ladder
 
 /// Writes the solutions and keeps those that compile as the project's partial solutions. Returns
 /// their targets.
-fn keep_compiling(claude: &Claude, compiler: &Compiler, project: &mut Project, official: &str, solutions: Vec<Solution>) -> Result<Vec<Target>, Box<dyn std::error::Error>> {
+fn keep_compiling(claude: &Claude, project: &mut Project, official: &str, solutions: Vec<Solution>) -> Result<Vec<Target>, Box<dyn std::error::Error>> {
+    let compiler = &Compiler::new(&project.dir.join("build"))?;
     project.partials = solutions.iter().map(|solution| solution.partial.clone()).collect();
     let sources: Vec<_> = solutions.iter().map(|solution| solution.source.clone()).collect();
     project.write_solutions(official, &sources)?;
@@ -261,8 +263,8 @@ fn keep_compiling(claude: &Claude, compiler: &Compiler, project: &mut Project, o
 }
 
 /// Asks for a new test plan while the last one does not compile or a generator panics, then verifies
-/// the project.
-fn write_tests(claude: &Claude, cargo: &Cargo, work: &Path, dir: &Path, statement: &str, project: &mut Project, targets: &[Target]) -> Result<(), Box<dyn std::error::Error>> {
+/// the project. Returns the passing run's report.
+fn write_tests(claude: &Claude, cargo: &Cargo, work: &Path, dir: &Path, statement: &str, project: &mut Project, targets: &[Target]) -> Result<Report, Box<dyn std::error::Error>> {
     let generator = read(&project.generator())?;
     let mut previous: Option<(String, String)> = None;
     for _ in 0..TRIES {
@@ -282,7 +284,7 @@ fn write_tests(claude: &Claude, cargo: &Cargo, work: &Path, dir: &Path, statemen
         };
         println!("Running EZCP...");
         match project.verify(dir, cargo, check, &mut |note| println!("  {note}"))? {
-            Outcome::Passed => return Ok(()),
+            Outcome::Passed(report) => return Ok(report),
             Outcome::Panicked(message) => {
                 println!("A generator panicked.");
                 previous = Some((source, format!("panicked: {message}")));
@@ -292,7 +294,8 @@ fn write_tests(claude: &Claude, cargo: &Cargo, work: &Path, dir: &Path, statemen
     Err(format!("the tests still fail after {TRIES} tries").into())
 }
 
-/// Asks for a new generator while the last one does not compile.
+/// Asks for a new generator while the last one does not compile or panics, then generates the
+/// stress tests.
 fn build_stress(claude: &Claude, cargo: &Cargo, dir: &Path, statement: &str, ladder: &Ladder, path: &Path) -> Result<Stress, Box<dyn std::error::Error>> {
     let mut previous: Option<(String, String)> = None;
     for _ in 0..TRIES {
@@ -301,12 +304,23 @@ fn build_stress(claude: &Claude, cargo: &Cargo, dir: &Path, statement: &str, lad
         report(&[stats]);
         runner::write(path, &source)?;
         println!("Building {}...", stress::DIR);
-        match build_fixing(claude, path, &[], || Stress::build(cargo, &dir.join(stress::DIR), path, ladder))? {
+        let generator = match build_fixing(claude, path, &[], || Generator::build(cargo, &dir.join(stress::DIR), path, ladder))? {
+            Ok(generator) => generator,
+            Err(errors) => {
+                previous = Some((read(path)?, errors));
+                continue;
+            }
+        };
+        println!("Generating the stress tests...");
+        match generator.generate()? {
             Ok(stress) => return Ok(stress),
-            Err(errors) => previous = Some((read(path)?, errors)),
+            Err(message) => {
+                println!("A generator panicked.");
+                previous = Some((read(path)?, format!("panicked: {message}")));
+            }
         }
     }
-    Err(format!("the generator still does not compile after {TRIES} tries").into())
+    Err(format!("the generator still fails after {TRIES} tries").into())
 }
 
 /// Builds, fixing the Rust source `path` while it does not compile. `others` are the sources it is

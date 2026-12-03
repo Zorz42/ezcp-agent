@@ -1,71 +1,87 @@
-//! Written by ezcp-agent. EZCP's stress tests of every tier, checking the candidates against the
-//! official solution; no tests are kept.
+//! Written by ezcp-agent. Writes the stress tests of every tier with the model's generator, each
+//! checked by the tier's validator, as `<dir>/<tier>/<test>.in`, counting from 1.
 //!
-//! Arguments: tiers, stress tests per tier, time limit in ms, memory limit in MB, the official
-//! solution's source, then each candidate as `<tiers it solves, comma-separated>:<source>`.
-//! Prints one [`Run`] as JSON.
+//! Arguments: the directory, the tiers, then the tests per tier. Prints `{"result": "done"}`, or
+//! `{"result": "panicked", "message": ...}` for the first test whose generator or validator panicked.
 
 #[path = {GENERATOR}]
 mod generator;
 
-use ezcp::{Error, Mode, Subtask, Task};
-use serde::Serialize;
+use ezcp::{Rng, ToOutput};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
-use std::{env, fs};
-
-/// Tiers and candidates are counted from 0.
-#[derive(Serialize)]
-#[serde(tag = "result", rename_all = "snake_case")]
-enum Run {
-    Passed,
-    CandidateFailed { candidate: usize, verdict: String, tier: usize },
-    OfficialFailed { verdict: String },
-    Error { message: String },
-}
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{env, fs, thread};
 
 fn main() {
-    let run = run().unwrap_or_else(|message| Run::Error { message });
-    println!("{}", serde_json::to_string(&run).expect("a run serializes"));
+    let args: Vec<String> = env::args().skip(1).collect();
+    let [dir, tiers, tests] = args.as_slice() else { exit("expected: dir tiers tests") };
+    let (Ok(tiers), Ok(tests)) = (tiers.parse::<usize>(), tests.parse::<usize>()) else { exit("tiers and tests are numbers") };
+    let dir = Path::new(dir);
+    panic::set_hook(Box::new(|_| {}));
+
+    let next = AtomicUsize::new(0);
+    // The panic of the first test that panicked.
+    let first_panic = Mutex::new(None::<(usize, String)>);
+    let workers = thread::available_parallelism().map_or(1, usize::from);
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= tiers * tests {
+                        break;
+                    }
+                    let (tier, test) = (index / tests, index % tests);
+                    match generate(tier, test) {
+                        Ok(input) => write(&dir.join(format!("{:02}", tier + 1)).join(format!("{:03}.in", test + 1)), &input),
+                        Err(message) => {
+                            let mut first = first_panic.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if first.as_ref().is_none_or(|(earlier, _)| index < *earlier) {
+                                *first = Some((index, format!("tier {}, test {}: {message}", tier + 1, test + 1)));
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let result = match first_panic.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        None => serde_json::json!({ "result": "done" }),
+        Some((_, message)) => serde_json::json!({ "result": "panicked", "message": message }),
+    };
+    println!("{result}");
 }
 
-fn run() -> Result<Run, String> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let [tiers, tests, time_ms, memory_mb, official, candidates @ ..] = args.as_slice() else {
-        return Err("expected: tiers tests time_ms memory_mb official tiers:candidate...".to_owned());
-    };
-    let number = |text: &str| text.parse::<usize>().map_err(|err| format!("{text}: {err}"));
-    let read = |path: &str| fs::read_to_string(path).map_err(|err| format!("{path}: {err}"));
-
-    let tests = number(tests)?;
-    let mut task = Task::new("stress", Path::new("run"))
-        .with_solution_source(&read(official)?)
-        .with_time_limit(number(time_ms)? as i32)
-        .with_memory_limit(number(memory_mb)?)
-        // With no tests kept there is nothing to hunt.
-        .with_min_failures(0);
-    for tier in 0..number(tiers)? {
-        task = task.with_subtask(
-            Subtask::new(1, &format!("tier {}", tier + 1))
-                .with_test(0, move |rng| generator::generate(rng, tier))
-                .with_stress_tests(tests)
-                .with_validator(move |input: &generator::Input| generator::validate(input, tier)),
-        );
+/// The input, else the panic.
+fn generate(tier: usize, test: usize) -> Result<String, String> {
+    let mut rng = Rng::from_seed(((tier as u64) << 32) | test as u64);
+    let input = catch(|| generator::generate(&mut rng, tier)).map_err(|message| format!("the generator panicked: {message}"))?;
+    catch(|| generator::validate(&input, tier)).map_err(|message| format!("the validator rejected the input: {message}"))?;
+    let mut input = input.to_output();
+    if !input.ends_with('\n') {
+        input.push('\n');
     }
-    for (i, candidate) in candidates.iter().enumerate() {
-        let (tiers, source) = candidate.split_once(':').ok_or_else(|| format!("{candidate}: expected tiers:source"))?;
-        let passes = tiers.split(',').map(number).collect::<Result<Vec<_>, _>>()?;
-        task = task.with_partial_solution(&i.to_string(), &read(source)?, &passes);
-    }
+    Ok(input)
+}
 
-    let official = |verdict: &str| Run::OfficialFailed { verdict: verdict.to_owned() };
-    Ok(match task.run_mode(Mode::Files) {
-        Ok(()) => Run::Passed,
-        Err(Error::PartialSolutionFailsSubtask { partial_number, verdict, subtask_number, .. }) => {
-            Run::CandidateFailed { candidate: partial_number - 1, verdict, tier: subtask_number - 1 }
-        }
-        Err(Error::SolutionTimedOut { .. }) => official("TLE"),
-        Err(Error::SolutionOutOfMemory { .. }) => official("MLE"),
-        Err(Error::SolutionCrash { .. }) => official("RTE"),
-        Err(err) => return Err(err.to_string()),
+fn catch<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    panic::catch_unwind(AssertUnwindSafe(f)).map_err(|payload| {
+        let message = payload.downcast_ref::<String>().cloned().or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()));
+        message.unwrap_or_else(|| "a panic without a message".to_owned())
     })
+}
+
+fn write(path: &Path, contents: &str) {
+    let written = path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::write(path, contents));
+    if let Err(err) = written {
+        exit(&format!("{}: {err}", path.display()));
+    }
+}
+
+fn exit(message: &str) -> ! {
+    eprintln!("{message}");
+    std::process::exit(2)
 }

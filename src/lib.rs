@@ -7,6 +7,7 @@ pub mod generator;
 pub mod ladder;
 pub mod limits;
 pub mod project;
+pub mod report;
 pub mod runner;
 pub mod solution;
 pub mod statement;
@@ -32,6 +33,8 @@ pub enum Error {
     Cargo(#[from] cargo::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Cpp(#[from] cpprunner::Error),
     #[error("{0}")]
     Invalid(String),
 }
